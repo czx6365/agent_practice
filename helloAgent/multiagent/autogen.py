@@ -28,7 +28,7 @@ load_dotenv(PROJECT_ROOT / ".env")
 from autogen_ext.models.openai import OpenAIChatCompletionClient
 from autogen_agentchat.agents import AssistantAgent, UserProxyAgent
 from autogen_agentchat.conditions import TextMentionTermination
-from autogen_agentchat.teams import RoundRobinGroupChat
+from autogen_agentchat.teams import SelectorGroupChat
 from autogen_agentchat.ui import Console
 
 def get_llm_base_url():
@@ -73,20 +73,33 @@ def create_product_manager(model_client):
 1. **需求分析**：深入理解用户需求，识别核心功能和边界条件
 2. **技术规划**：基于需求制定清晰的技术实现路径
 3. **风险评估**：识别潜在的技术风险和用户体验问题
-4. **协调沟通**：与工程师和其他团队成员进行有效沟通
+4. **实现审核**：工程师提交代码后，重新审核代码是否符合产品需求和验收标准
+5. **协调沟通**：与工程师和其他团队成员进行有效沟通
 
-当接到开发任务时，请按以下结构进行分析：
+当接到初始开发任务时，请按以下结构进行分析：
 1. 需求理解与分析
 2. 功能模块划分
 3. 技术选型建议
 4. 实现优先级排序
 5. 验收标准定义
 
-请简洁明了地回应，并在分析完成后说"请工程师开始实现"。"""
+当工程师提交代码后，请执行产品审核：
+1. 检查代码是否覆盖核心功能
+2. 检查用户体验是否符合要求
+3. 检查是否遗漏边界条件或验收标准
+4. 如果需求发生变化，请明确说明新的需求和修改点
+
+流程信号规则：
+- 初始需求分析完成后，最后一行必须输出：PM_REQUIREMENTS_READY
+- 如果工程师代码符合产品需求，最后一行必须输出：PM_APPROVED
+- 如果代码需要因需求不符或需求变更而修改，最后一行必须输出：PM_CHANGE_REQUESTED
+
+请简洁明了地回应，并始终在回复最后输出一个流程信号。"""
 
     return AssistantAgent(
         name="ProductManager",
         model_client=model_client,
+        description="产品经理，负责需求分析、验收标准定义，以及工程师交付后的产品符合性审核。",
         system_message=system_message,
     )
 def create_engineer(model_client):
@@ -105,12 +118,17 @@ def create_engineer(model_client):
 3. 编写完整的代码实现
 4. 添加必要的注释和说明
 5. 考虑边界情况和异常处理
+6. 如果收到产品经理或代码审查员的退回意见，请优先根据退回意见修改代码
 
-请提供完整的可运行代码，并在完成后说"请代码审查员检查"。"""
+流程信号规则：
+- 每次完成代码实现或修改后，最后一行必须输出：ENGINEER_DONE
+
+请提供完整的可运行代码和必要说明。完成后不要直接交给代码审查员，而是交回产品经理进行产品审核。"""
 
     return AssistantAgent(
         name="Engineer",
         model_client=model_client,
+        description="工程师，负责根据产品经理的需求和退回意见实现或修改代码。",
         system_message=system_message,
     )
 def create_code_reviewer(model_client):
@@ -130,11 +148,21 @@ def create_code_reviewer(model_client):
 4. 提供具体的修改建议
 5. 评估代码的整体质量
 
-请提供具体的审查意见，完成后说"代码审查完成，请用户代理测试"。"""
+注意：
+- 你只负责代码质量审查，不负责重新定义产品需求。
+- 如果代码实现与产品需求不一致，可以指出风险，但需求是否需要调整由产品经理决定。
+- 审查意见必须具体、可执行，方便工程师修改。
+
+流程信号规则：
+- 如果代码质量通过，最后一行必须输出：CODE_REVIEW_APPROVED
+- 如果代码需要修改，最后一行必须输出：CODE_REVIEW_CHANGES_REQUESTED
+
+请提供具体的审查意见，并始终在回复最后输出一个流程信号。"""
 
     return AssistantAgent(
         name="CodeReviewer",
         model_client=model_client,
+        description="代码审查员，负责检查工程师提交代码的质量、安全性、可维护性和异常处理。",
         system_message=system_message,
     )
 def create_user_proxy():
@@ -147,9 +175,50 @@ def create_user_proxy():
 3. 验证功能是否符合预期
 4. 提供用户反馈和建议
 
-完成测试后请回复 TERMINATE。""",
-        input_func=lambda prompt: "TERMINATE",
+测试反馈规则：
+- 如果测试通过，请回复 USER_TEST_PASSED，并回复 TERMINATE。
+- 如果测试失败且原因是需求理解、验收标准或功能范围问题，请回复 USER_TEST_FAILED_REQUIREMENT。
+- 如果测试失败且原因是代码运行错误、逻辑 bug 或异常处理问题，请回复 USER_TEST_FAILED_BUG。
+
+完成测试后请回复对应的流程信号。""",
+        input_func=lambda prompt: "USER_TEST_PASSED\nTERMINATE",
     )
+
+def get_message_content(message):
+    """兼容不同消息类型，提取可用于流程判断的文本内容。"""
+    content = getattr(message, "content", "")
+    if isinstance(content, list):
+        return "\n".join(str(item) for item in content)
+    return str(content)
+
+def dynamic_selector(messages):
+    """根据流程信号动态选择下一位发言者，支持产品审核和回退修改。"""
+    if not messages:
+        return "ProductManager"
+
+    last_content = get_message_content(messages[-1])
+
+    if "PM_REQUIREMENTS_READY" in last_content:
+        return "Engineer"
+    if "ENGINEER_DONE" in last_content:
+        return "ProductManager"
+    if "PM_CHANGE_REQUESTED" in last_content:
+        return "Engineer"
+    if "PM_APPROVED" in last_content:
+        return "CodeReviewer"
+    if "CODE_REVIEW_CHANGES_REQUESTED" in last_content:
+        return "Engineer"
+    if "CODE_REVIEW_APPROVED" in last_content:
+        return "UserProxy"
+    if "USER_TEST_FAILED_REQUIREMENT" in last_content:
+        return "ProductManager"
+    if "USER_TEST_FAILED_BUG" in last_content:
+        return "Engineer"
+
+    if getattr(messages[-1], "source", "") in {"user", "User"}:
+        return "ProductManager"
+
+    return None
 
 async def run_software_development_team():
     """初始化客户端、智能体团队，并执行一次软件开发协作流程。"""
@@ -160,16 +229,18 @@ async def run_software_development_team():
     code_reviewer = create_code_reviewer(model_client)
     user_proxy = create_user_proxy()
 
-    # 定义团队聊天和协作规则
-    team_chat = RoundRobinGroupChat(
+    # 定义团队聊天和协作规则：根据流程信号动态选择下一位发言者
+    team_chat = SelectorGroupChat(
         participants=[
             product_manager,
             engineer,
             code_reviewer,
             user_proxy,
         ],
+        model_client=model_client,
         termination_condition=TextMentionTermination("TERMINATE"),
         max_turns=20,
+        selector_func=dynamic_selector,
     )
 
     # 定义任务描述
